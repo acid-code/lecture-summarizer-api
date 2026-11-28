@@ -62,17 +62,20 @@ async function uploadToGemini(ai: GoogleGenAI, url: string, fallbackMime: string
  */
 async function withRetry<T>(f: (model: string, ai: GoogleGenAI) => Promise<T>, tries = Number(process.env.GEMINI_RETRIES || 5)): Promise<T> {
   const keys = keyPool.available(geminiKeys());
-  let authErr: Error | undefined, sawQuota = false;
+  let authErr: Error | undefined, sawQuota = false, sawRpm = false;
   for (let i = 0; i < keys.length; i++) {
     try { return await withRetryKey(keys[i], i, f, tries); } catch (e) {
       if (e instanceof KeyAuthError) { authErr = e; console.warn(`gemini key#${i} (${keyId(keys[i])}): auth error, trying next key`); continue; }
       if (!(e instanceof QuotaError)) throw e;
       sawQuota = true;
       if ((e as KeyQuotaError).daily) keyPool.markExhausted(keys[i]);
+      else sawRpm = true;
       if (i + 1 < keys.length) console.warn(`gemini key ${maskKey(keys[i])}: model ladder exhausted, switching to next key (${i + 2}/${keys.length})`);
     }
   }
   if (authErr && !sawQuota) throw new Error(authErr.message);
+  // If any key only hit per-minute RPM (not daily RPD), soft-hold instead of hard-failing with a fake RPD error.
+  if (sawRpm) throw new GeminiOverloadedError(models());
   throw new QuotaError();
 }
 class KeyQuotaError extends QuotaError { constructor(public daily: boolean) { super(); } }

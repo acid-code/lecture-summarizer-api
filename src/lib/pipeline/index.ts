@@ -45,6 +45,24 @@ export interface Artifacts {
  */
 export const RUN_LEASE_MS = Number(process.env.JOB_RUN_LEASE_MS || 330_000);
 export const MAX_STAGE_RUNS = Number(process.env.JOB_MAX_STAGE_RUNS || 3);
+
+/**
+ * In-process concurrency cap for heavy AI stages (repair/summary) on long-running local servers.
+ * Prevents 5-10 concurrent phone polls from slamming Gemini's 15 RPM limit simultaneously.
+ */
+const MAX_CONCURRENT_AI = Math.max(1, Number(process.env.MAX_CONCURRENT_AI || 2));
+let aiInFlight = 0;
+const aiWaiters: (() => void)[] = [];
+async function withAiSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (aiInFlight >= MAX_CONCURRENT_AI) {
+    await new Promise<void>((resolve) => aiWaiters.push(resolve));
+  }
+  aiInFlight++;
+  try { return await fn(); } finally {
+    aiInFlight--;
+    aiWaiters.shift()?.();
+  }
+}
 export function stageRunDecision(run: Artifacts["run"], stage: string, jobUpdatedAt: number, now = Date.now()):
   { action: "busy" } | { action: "fail"; runs: number } | { action: "run"; n: number } {
   const same = run && run.stage === stage && jobUpdatedAt <= run.at; // a retry/reset bumps updatedAt past the lease → fresh
@@ -481,11 +499,11 @@ export async function advanceJob(jobId: string) {
         if (a.slidesOnly) { a.repair = []; a.repaired = a.asr; break; }
         a.asr = dedupeTranscript(cleanTranscript(a.asrRaw ?? a.asr!)); // also cleans/dedupes ASR stored before these fixes existed
         delete (a.asr as { dedupedCount?: number }).dedupedCount;
-        a.repair = await ai.repairTerms(a.asr, ctx);
+        a.repair = await withAiSlot(() => ai.repairTerms(a.asr!, ctx));
         a.repaired = applyRepairs(a.asr!, a.repair);
         break;
       case "summary":
-      {
+      await withAiSlot(async () => {
         const tr = a.repaired ?? a.asr ?? { language: "he", segments: [] };
         const dn = jobDensity(a);
         // Pin density on options before a.summary is set so jobDensity(a) can never flip from "standard" to "detailed".
@@ -509,7 +527,7 @@ export async function advanceJob(jobId: string) {
           if (!a.slidesOnly) a.coverage = computeCoverage(tr, a.summary);
           a.summary.memory_pairs = memoryPairs(a.summary);
           a.summary.transcript_thin = a.slidesOnly ? false : isTranscriptThin(tr, ctx.slidesText) || !!a.summary.transcript_thin;
-          break;
+          return;
         }
         let hs: LectureSummary | null = null;
         if (!a.slidesOnly && ai.hierarchicalStep && !a.hierFailed && useHierarchical(tr)) {
@@ -520,7 +538,7 @@ export async function advanceJob(jobId: string) {
             next = "summary";
             const h = a.hier ?? {}, n = h.outline?.sections?.length;
             a.progressDetail = { stage: "summary", label: a.hierFailed ? "Summarizing (fallback)" : n ? `Summarizing sections ${h.sections?.length ?? 0}/${n}` : `Summarizing notes ${h.parts?.length ?? 0} parts` };
-            break;
+            return;
           }
           delete a.hier;
         }
@@ -542,8 +560,8 @@ export async function advanceJob(jobId: string) {
         a.summary.memory_pairs=memoryPairs(a.summary);
         // Server-side truth wins over the model's flag.
         a.summary.transcript_thin = a.slidesOnly ? false : isTranscriptThin(tr, ctx.slidesText) || !!a.summary.transcript_thin;
-        break;
-      }
+      });
+      break;
       case "pdf": {
         if (!a.summary?.sections) {
           // Guard against a missing summary (e.g. concurrent resummarize reset): fall back to summary instead of crashing.
