@@ -277,7 +277,7 @@ export function salvageSegments(raw: string): { start: number; end: number; text
 }
 
 /** Route a JSON text prompt through local LLM when preferred (or as fallback on Gemini quota/overload). */
-async function hybridJson<T>(stage: LocalStage, prompt: string, opts: { maxTokens?: number } = {}): Promise<T> {
+async function hybridJson<T>(stage: LocalStage, prompt: string, opts: { maxTokens?: number; expectArray?: boolean } = {}): Promise<T> {
   if (preferLocalStage(stage) && await localLlmAvailable()) {
     try {
       return await localJson<T>(prompt, opts);
@@ -434,7 +434,7 @@ export const geminiProvider: AiProvider = {
       const out: Repair[] = [];
       for (let o = 0; o < tr.segments.length; o += size) {
         const part = { ...tr, segments: tr.segments.slice(o, o + size) };
-        try { const r = await hybridJson<Repair[]>("repair", mk(part, ctx, o), { maxTokens: 8192 }); if (Array.isArray(r)) out.push(...r); }
+        try { const r = await hybridJson<Repair[]>("repair", mk(part, ctx, o), { maxTokens: 8192, expectArray: true }); if (Array.isArray(r)) out.push(...r); }
         catch (e) { if (o === 0 && mk === repairPrompt) throw e; console.warn(`repair chunk ${o} skipped: ${(e as Error).message}`); }
       }
       return out;

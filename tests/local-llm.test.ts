@@ -15,8 +15,8 @@ test("preferLocalStage respects LOCAL_LLM_URL and LOCAL_LLM_STAGES", () => {
     assert.equal(preferLocalStage("repair"), false);
     process.env.LOCAL_LLM_URL = "http://127.0.0.1:8080";
     delete process.env.LOCAL_LLM_STAGES;
-    assert.equal(preferLocalStage("repair"), true);
     assert.equal(preferLocalStage("derive"), true);
+    assert.equal(preferLocalStage("repair"), false);
     assert.equal(preferLocalStage("summary"), false);
   } finally {
     if (prevUrl === undefined) delete process.env.LOCAL_LLM_URL; else process.env.LOCAL_LLM_URL = prevUrl;

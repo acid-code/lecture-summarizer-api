@@ -19,7 +19,7 @@ export function localLlmConfigured(): boolean {
 
 export function preferLocalStage(stage: LocalStage): boolean {
   if (!baseUrl()) return false;
-  const raw = (process.env.LOCAL_LLM_STAGES ?? "repair,derive").toLowerCase();
+  const raw = (process.env.LOCAL_LLM_STAGES ?? "derive").toLowerCase();
   if (/^(0|off|false|none)$/.test(raw.trim())) return false;
   return raw.split(",").map((s) => s.trim()).includes(stage);
 }
@@ -54,7 +54,7 @@ export function stripThinking(s: string): string {
   return s.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 }
 
-export async function localJson<T>(prompt: string, opts: { maxTokens?: number } = {}): Promise<T> {
+export async function localJson<T>(prompt: string, opts: { maxTokens?: number; expectArray?: boolean } = {}): Promise<T> {
   const url = baseUrl();
   if (!url) throw new Error("LOCAL_LLM_URL not configured");
   const r = await fetch(`${url}/v1/chat/completions`, {
@@ -65,7 +65,8 @@ export async function localJson<T>(prompt: string, opts: { maxTokens?: number } 
       model: modelName(),
       temperature: 0.2,
       max_tokens: opts.maxTokens ?? 16384,
-      response_format: { type: "json_object" },
+      // json_object grammar in llama-server forbids top-level JSON arrays (e.g. Repair[]).
+      ...(opts.expectArray ? {} : { response_format: { type: "json_object" } }),
       // llama-server / Qwen3.5+ Jinja template switch to disable reasoning tokens for fast JSON.
       chat_template_kwargs: { enable_thinking: false },
       messages: [{ role: "user", content: prompt }],
@@ -79,11 +80,17 @@ export async function localJson<T>(prompt: string, opts: { maxTokens?: number } 
   const raw = stripThinking(j.choices?.[0]?.message?.content ?? "");
   if (!raw) throw new Error("local-llm returned empty content");
   const extracted = extractJson(raw);
+  let parsed: unknown;
   try {
-    return JSON.parse(extracted) as T;
+    parsed = JSON.parse(extracted);
   } catch {
-    return JSON.parse(repairJsonEscapes(extracted)) as T;
+    parsed = JSON.parse(repairJsonEscapes(extracted));
   }
+  if (opts.expectArray && !Array.isArray(parsed) && parsed && typeof parsed === "object") {
+    const arr = Object.values(parsed as Record<string, unknown>).find(Array.isArray);
+    if (arr) return arr as T;
+  }
+  return parsed as T;
 }
 
 export function resetLocalHealthCache() {
