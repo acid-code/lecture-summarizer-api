@@ -27,6 +27,7 @@ export { cooldowns } from "./quota";
 const INLINE_MAX = 15 * 1024 * 1024; // inline small files (request limit ~20 MB); larger go through the Files API
 import { geminiKeys, keyId, keyPool, maskKey } from "./keys";
 import { backoffMs, classifyGeminiError, GeminiOverloadedError, overloadFallback } from "./overload";
+import { localJson, localLlmAvailable, preferLocalStage, type LocalStage } from "./local-llm";
 export { GeminiOverloadedError } from "./overload";
 const clients = new Map<string, GoogleGenAI>();
 const clientFor = (key: string) => { let c = clients.get(key); if (!c) clients.set(key, c = new GoogleGenAI({ apiKey: key })); return c; };
@@ -275,6 +276,26 @@ export function salvageSegments(raw: string): { start: number; end: number; text
   return out.filter((s, i) => !(i >= 2 && s.text === out[i - 1].text && s.text === out[i - 2].text));
 }
 
+/** Route a JSON text prompt through local LLM when preferred (or as fallback on Gemini quota/overload). */
+async function hybridJson<T>(stage: LocalStage, prompt: string, opts: { maxTokens?: number } = {}): Promise<T> {
+  if (preferLocalStage(stage) && await localLlmAvailable()) {
+    try {
+      return await localJson<T>(prompt, opts);
+    } catch (e) {
+      console.warn(`local-llm ${stage} failed, falling back to Gemini: ${(e as Error).message}`);
+    }
+  }
+  try {
+    return await json<T>([prompt]);
+  } catch (e) {
+    if ((e instanceof QuotaError || e instanceof GeminiOverloadedError) && await localLlmAvailable()) {
+      console.warn(`gemini ${stage} unavailable (${(e as Error).message.slice(0, 80)}), falling back to local-llm`);
+      return await localJson<T>(prompt, opts);
+    }
+    throw e;
+  }
+}
+
 export const geminiProvider: AiProvider = {
   name: "gemini",
   async transcribe(audio, ctx): Promise<WindowTranscript> {
@@ -413,7 +434,7 @@ export const geminiProvider: AiProvider = {
       const out: Repair[] = [];
       for (let o = 0; o < tr.segments.length; o += size) {
         const part = { ...tr, segments: tr.segments.slice(o, o + size) };
-        try { const r = await json<Repair[]>([mk(part, ctx, o)]); if (Array.isArray(r)) out.push(...r); }
+        try { const r = await hybridJson<Repair[]>("repair", mk(part, ctx, o), { maxTokens: 8192 }); if (Array.isArray(r)) out.push(...r); }
         catch (e) { if (o === 0 && mk === repairPrompt) throw e; console.warn(`repair chunk ${o} skipped: ${(e as Error).message}`); }
       }
       return out;
@@ -426,23 +447,23 @@ export const geminiProvider: AiProvider = {
   },
   async summarize(t, repairs, ctx): Promise<LectureSummary> {
     const prompt = summaryPrompt(t, repairs, ctx);
-    const first = unwrapSummary(await json<LectureSummary>([prompt]));
+    const first = unwrapSummary(await hybridJson<LectureSummary>("summary", prompt));
     const dn = ctx.density ?? "standard";
     if (!ctx.slidesOnly && summaryOvergrown(first, t, dn)) {
       console.warn(`summary overgrew thin transcript (${spokenSectionCount(first)} sections, ${dn}); retrying with shrink`);
-      const shrunk = await json<LectureSummary>([prompt + shrinkNote(t, dn)]).then(unwrapSummary).catch(() => null);
+      const shrunk = await hybridJson<LectureSummary>("summary", prompt + shrinkNote(t, dn)).then(unwrapSummary).catch(() => null);
       if (shrunk && (spokenSectionCount(shrunk) < spokenSectionCount(first) || !summaryOvergrown(shrunk, t, dn))) return shrunk;
     }
     if (ctx.slidesOnly || !summaryTooShort(first, t, dn)) return first;
     console.warn(`summary too short (${spokenSectionCount(first)} sections, target ${depthTargets(t, dn).sections}, ${dn}); retrying with expand`);
-    const second = await json<LectureSummary>([prompt + expandNote(spokenSectionCount(first), t, dn)]).then(unwrapSummary).catch(() => null);
+    const second = await hybridJson<LectureSummary>("summary", prompt + expandNote(spokenSectionCount(first), t, dn)).then(unwrapSummary).catch(() => null);
     return second && spokenSectionCount(second) > spokenSectionCount(first) ? second : first;
   },
   hierarchicalStep(t, ctx, state, deadline) {
-    return hierarchicalStep(t, ctx, <T,>(p: string) => json<T>([p]), state, deadline);
+    return hierarchicalStep(t, ctx, <T,>(p: string) => hybridJson<T>("summary", p), state, deadline);
   },
   async deriveSummary(source, target, ctx): Promise<LectureSummary> {
-    const derived = unwrapSummary(await json<LectureSummary>([deriveSummaryPrompt(source, target, ctx)]));
+    const derived = unwrapSummary(await hybridJson<LectureSummary>("derive", deriveSummaryPrompt(source, target, ctx)));
     if (!derived.structure_mode && source.structure_mode) derived.structure_mode = source.structure_mode;
     if (!derived.big_picture && source.big_picture) derived.big_picture = source.big_picture;
     if (derived.transcript_thin === undefined && source.transcript_thin !== undefined) derived.transcript_thin = source.transcript_thin;
