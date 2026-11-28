@@ -4,6 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: lecture-summarizer-api
+    init: true
     env_file:
       - .env.docker
     environment:
