@@ -1,13 +1,15 @@
 import { pageInRange, type SlideRange } from "../slide-ranges";
 /**
  * Figure embedding for the study PDF: render slide pages to JPEG thumbnails, let a cheap vision model
- * (Mistral, `ministral-14b-2512` by default) pick up to FIGURES_MAX important figures {page, caption, section},
- * and return them for render.ts to place inline under the matching summary section.
+ * pick up to FIGURES_MAX important figures {page, caption, section}, and return them for render.ts
+ * to place inline under the matching summary section.
  *
+ *  - Prefer local OpenAI-compatible vision (FIGURES_VISION_URL, e.g. Ollama gemma3/qwen3.5:4b on the mini-PC).
+ *  - Optional Mistral cloud fallback while a key remains (MISTRAL_API_KEY).
  *  - PDF: rendered in-process with unpdf + @napi-rs/canvas (works on Vercel, no system binaries).
  *  - PPTX: converted to PDF with LibreOffice (`soffice`) when available; otherwise skipped (text-only).
  *  - Pages are pre-filtered (embedded image ops + little text) and capped (FIGURES_MAX_PAGES) before any API call.
- *  - No MISTRAL_API_KEY or Mistral error → heuristic picks (image-heavy, low-text pages), section matched lexically.
+ *  - No vision endpoint / errors → heuristic picks (image-heavy, low-text pages), section matched lexically.
  *  - FIGURES=off disables everything. Never throws: figures are best-effort, the summary always ships.
  */
 import { execFile } from "node:child_process";
@@ -40,19 +42,101 @@ interface Pick { c: PageInfo; section: number; caption: string; relevance: numbe
 
 const env = (k: string, d: string) => process.env[k]?.trim() || d;
 export const figuresEnabled = () => !/^(0|off|false|no)$/i.test(env("FIGURES", "on"));
-const MAX = () => Number(env("FIGURES_MAX", "6"));
-const MAX_PAGES = () => Number(env("FIGURES_MAX_PAGES", "24"));
+const MAX = () => Number(env("FIGURES_MAX", "8"));
+const MAX_PAGES = () => Number(env("FIGURES_MAX_PAGES", "32"));
 /** Max figures under one section (default 1 = only the single best slide per section). */
 const PER_SECTION = () => Math.max(1, Number(env("FIGURES_PER_SECTION", "1")));
 /** Minimum model relevance (0-10) to keep a pick. */
-const MIN_REL = () => Number(env("FIGURES_MIN_RELEVANCE", "7"));
+const MIN_REL = () => Number(env("FIGURES_MIN_RELEVANCE", "6"));
+
+/**
+ * Lecture/recitation index from a deck or lecture title ("Lecture 7", "שיעור 6", "תרגול 3", "Recitation 2").
+ * Used to drop previous-week decks that were auto-attached without a slide_range.
+ */
+export function deckLectureIndex(name: string): number | null {
+  const clean = name.replace(/^\d{4,}[_-]/, "").replace(/\.[A-Za-z0-9]{2,5}$/, "");
+  const keyed = clean.match(/(?:lecture|lec|שיעור|הרצאה|recitation|recit|תרגול|מצגת)[\s_#.:-]*0*(\d{1,2})(?!\d)/i);
+  if (keyed) return Number(keyed[1]);
+  const leading = clean.match(/^0*(\d{1,2})(?:[._\s-]+|$)/);
+  if (leading) return Number(leading[1]);
+  return null;
+}
+
+/**
+ * Prefer the deck that matches this lecture; drop older numbered siblings unless they have a page focus range.
+ * Fixes genetics-style attachments where Lecture N-1 rides along into Lecture N and steals figures.
+ */
+export function filterDecksForFigures(decks: SlideDeck[], lectureTitle?: string | null): SlideDeck[] {
+  if (decks.length <= 1) return decks;
+  const titleIdx = lectureTitle ? deckLectureIndex(lectureTitle) : null;
+  const scored = decks.map((d) => ({ d, n: deckLectureIndex(d.name), ranged: Boolean(d.range) }));
+  if (titleIdx != null) {
+    const match = scored.filter((x) => x.n === titleIdx || x.ranged || x.n == null);
+    // Keep title-matching + ranged + unnumbered; only fall back to all if that emptied the set.
+    if (match.some((x) => x.n === titleIdx || x.ranged)) return match.map((x) => x.d);
+  }
+  const nums = scored.map((x) => x.n).filter((n): n is number => n != null);
+  if (nums.length >= 2) {
+    const newest = Math.max(...nums);
+    return scored.filter((x) => x.n == null || x.n === newest || x.ranged).map((x) => x.d);
+  }
+  return decks;
+}
 /** dHash hamming distance (of 64) at or below which two slides count as the same image (e.g. PDF + PPTX of one deck, or a repeated slide). */
 const DUP_DIST = () => Number(env("FIGURES_DUP_DISTANCE", "6"));
 const WIDTH = () => Number(env("FIGURES_WIDTH", "1000"));
 export const MISTRAL_MODEL = () => env("MISTRAL_VISION_MODEL", "ministral-14b-2512");
-/** Mistral vision rejects requests with more than 8 images ("Total number of images exceeds the maximum allowed of 8"). */
-const IMAGES_PER_CALL = () => Math.max(1, Math.min(8, Number(env("MISTRAL_MAX_IMAGES", "8"))));
-const CHAT_URL = "https://api.mistral.ai/v1/chat/completions";
+export const LOCAL_VISION_MODEL = () => env("FIGURES_VISION_MODEL", "qwen3.5:4b");
+/** Local OpenAI-compatible base (…/v1). Empty disables local vision. */
+export const localVisionBase = () => (process.env.FIGURES_VISION_URL || "").trim().replace(/\/+$/, "");
+/** MISTRAL_API_KEY (also accepts the misspelled MISTRAL_API_KRY that production was configured with). */
+export const mistralKey = () => (process.env.MISTRAL_API_KEY || process.env.MISTRAL_API_KRY || "").trim() || undefined;
+/** Images per vision call (local 4B models are safer under 6; Mistral caps at 8). */
+const IMAGES_PER_CALL = (local: boolean) => Math.max(1, Math.min(local ? 6 : 8, Number(env(local ? "FIGURES_VISION_MAX_IMAGES" : "MISTRAL_MAX_IMAGES", local ? "6" : "8"))));
+const MISTRAL_CHAT_URL = "https://api.mistral.ai/v1/chat/completions";
+const visionTimeoutMs = () => Math.max(15_000, Number(env("FIGURES_VISION_TIMEOUT_MS", "120000")));
+
+type VisionBackend = { label: string; url: string; model: string; auth?: string; local: boolean };
+
+/** Ordered vision backends: local Ollama/llama first, optional Mistral last. */
+export function visionBackends(): VisionBackend[] {
+  const out: VisionBackend[] = [];
+  const local = localVisionBase();
+  if (local) {
+    out.push({
+      label: "local",
+      url: `${local}/chat/completions`,
+      model: LOCAL_VISION_MODEL(),
+      local: true,
+    });
+  }
+  const key = mistralKey();
+  if (key) {
+    out.push({
+      label: "mistral",
+      url: MISTRAL_CHAT_URL,
+      model: MISTRAL_MODEL(),
+      auth: key,
+      local: false,
+    });
+  }
+  return out;
+}
+
+/** Fast probe so a stopped Ollama never burns the full vision timeout. */
+async function visionReachable(backend: VisionBackend): Promise<boolean> {
+  if (!backend.local) return true;
+  const root = backend.url.replace(/\/chat\/completions$/, "");
+  try {
+    const r = await fetch(`${root}/models`, {
+      signal: AbortSignal.timeout(2_000),
+      headers: backend.auth ? { authorization: `Bearer ${backend.auth}` } : undefined,
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
 
 const run = promisify(execFile);
 /** Load the native canvas via require (dynamic import() breaks under some loaders/bundlers). */
@@ -181,7 +265,7 @@ export function finalizePicks<T extends { c: { page: number; sha?: string; dhash
   return kept;
 }
 
-async function mistralPick(key: string, s: LectureSummary, cands: PageInfo[], max: number, he: boolean): Promise<Pick[]> {
+async function visionPick(backend: VisionBackend, s: LectureSummary, cands: PageInfo[], max: number, he: boolean): Promise<Pick[]> {
   const sections = s.sections.map((x, i) => {
     const sl = [...sectionSlides(x)].sort((a, b) => a - b);
     return `${i}: ${x.heading}${sl.length ? ` (cites slides ${sl.join(", ")})` : ""}\n   key points: ${x.bullets.join(" | ").slice(0, 300)}`;
@@ -201,17 +285,35 @@ Reply with JSON only: {"figures":[{"id":"<id>","section":<index>,"relevance":<0-
   for (const c of cands) {
     const cited = citedSections(s, c.page);
     content.push({ type: "text", text: `id ${c.deck}#${c.page}${cited.length ? ` (cited by section ${cited.join(", ")})` : ""}` });
-    content.push({ type: "image_url", image_url: `data:image/jpeg;base64,${c.jpeg!.toString("base64")}` });
+    // Object form works for Ollama OpenAI-compat and Mistral; string form is Mistral-only.
+    content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${c.jpeg!.toString("base64")}` } });
   }
-  const r = await fetch(CHAT_URL, {
-    method: "POST", signal: AbortSignal.timeout(90_000),
-    headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-    body: JSON.stringify({ model: MISTRAL_MODEL(), temperature: 0.1, response_format: { type: "json_object" }, max_tokens: 1500,
-      messages: [{ role: "user", content }] }),
+  const r = await fetch(backend.url, {
+    method: "POST", signal: AbortSignal.timeout(visionTimeoutMs()),
+    headers: {
+      "content-type": "application/json",
+      ...(backend.auth ? { authorization: `Bearer ${backend.auth}` } : {}),
+    },
+    body: JSON.stringify({
+      model: backend.model,
+      temperature: 0.1,
+      response_format: { type: "json_object" },
+      max_tokens: 1500,
+      // Qwen3.5 via Ollama otherwise parks the JSON in reasoning and leaves content empty.
+      ...(backend.local ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+      messages: [{ role: "user", content }],
+    }),
   });
-  if (!r.ok) throw new Error(`mistral ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  const j = await r.json() as { choices?: { message?: { content?: string } }[] };
-  const raw = (j.choices?.[0]?.message?.content ?? "").replace(/^```(?:json)?|```$/gm, "").trim();
+  if (!r.ok) throw new Error(`${backend.label} ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  const j = await r.json() as { choices?: { message?: { content?: string; reasoning?: string } }[] };
+  const msg = j.choices?.[0]?.message;
+  let raw = (msg?.content ?? "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/^```(?:json)?|```$/gm, "").trim();
+  // Some Ollama builds still leave JSON only in reasoning when thinking cannot be fully disabled.
+  if (!raw && msg?.reasoning) {
+    const m = msg.reasoning.match(/\{[\s\S]*"figures"[\s\S]*\}/);
+    if (m) raw = m[0];
+  }
+  if (!raw) throw new Error(`${backend.label} returned empty content`);
   const out = (JSON.parse(raw).figures ?? []) as { id?: string; section?: number; caption?: string; relevance?: number }[];
   return out.flatMap((f) => {
     const c = cands.find((x) => `${x.deck}#${x.page}` === String(f.id).replace(/^id\s*/, ""));
@@ -236,8 +338,6 @@ export function isTitleSlide(p: { page: number; text: string; imageOps: number }
 export let lastFigureNote = "";
 /** Heuristic (no-vision) picks score 6-6.2 when uncited; the vision threshold (7) silently dropped all of them. */
 const HEURISTIC_MIN_REL = 6;
-/** MISTRAL_API_KEY (also accepts the misspelled MISTRAL_API_KRY that production was configured with). */
-export const mistralKey = () => (process.env.MISTRAL_API_KEY || process.env.MISTRAL_API_KRY || "").trim() || undefined;
 
 /** PPTX without LibreOffice: per slide, its largest embedded raster picture (≥15 KB) as a JPEG candidate. */
 export async function pptxMediaPages(deck: string, data: Uint8Array): Promise<PageInfo[]> {
@@ -267,14 +367,19 @@ export async function pptxMediaPages(deck: string, data: Uint8Array): Promise<Pa
     return out;
   } catch (e) { console.warn("pptx media extraction failed:", (e as Error).message); return []; }
 }
-export async function pickFigures(decks: SlideDeck[], s: LectureSummary): Promise<Figure[]> {
+export async function pickFigures(decks: SlideDeck[], s: LectureSummary, lectureTitle?: string | null): Promise<Figure[]> {
   lastFigureNote = !figuresEnabled() ? "FIGURES=off" : !decks.length ? "no decks" : !s.sections?.length ? "no sections" : "";
   if (lastFigureNote) return [];
   try {
+    const focused = filterDecksForFigures(decks, lectureTitle ?? s.title);
+    if (focused.length < decks.length) {
+      const dropped = decks.filter((d) => !focused.includes(d)).map((d) => d.name);
+      console.warn(`figures: dropped prior/unfocused decks without slide_range: ${dropped.join(", ")}`);
+    }
     const all: PageInfo[] = [];
     const pdfBytes = new Map<string, Uint8Array>();
     const docs = new Map<string, Awaited<ReturnType<typeof getDocumentProxy>>>();
-    for (const d of decks) {
+    for (const d of focused) {
       const pdfData = isPptx(d.mime, d.name) || d.name.toLowerCase().endsWith(".pptx") ? await pptxToPdf(d.data)
         : d.mime.includes("pdf") || d.name.toLowerCase().endsWith(".pdf") ? d.data : null;
       if (!pdfData) {
@@ -302,15 +407,27 @@ export async function pickFigures(decks: SlideDeck[], s: LectureSummary): Promis
     if (!cands.length) { lastFigureNote = `no candidate pages (${all.length} analyzed)`; return []; }
     const he = /[\u0590-\u05FF]/.test(s.overview + s.title);
     let picks: Pick[] | null = null;
-    const key = mistralKey();
-    if (key) {
-      // Batch candidates (≤8 images per call), run in parallel; finalizePicks ranks all batches together by relevance.
-      const n = IMAGES_PER_CALL(), batches: PageInfo[][] = [];
+    for (const backend of visionBackends()) {
+      if (!(await visionReachable(backend))) {
+        console.warn(`figures vision ${backend.label} unreachable, trying next`);
+        continue;
+      }
+      // Batch candidates, run in parallel; finalizePicks ranks all batches together by relevance.
+      const n = IMAGES_PER_CALL(backend.local), batches: PageInfo[][] = [];
       for (let i = 0; i < cands.length; i += n) batches.push(cands.slice(i, i + n));
-      const res = await Promise.allSettled(batches.map((b) => mistralPick(key, s, b, max, he)));
+      const res = await Promise.allSettled(batches.map((b) => visionPick(backend, s, b, max, he)));
       const ok = res.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
-      res.forEach((r) => { if (r.status === "rejected") console.warn("mistral figure batch failed:", String((r.reason as Error)?.message).replace(key, "***")); });
-      picks = ok.length ? ok.flat() : null;
+      res.forEach((r) => {
+        if (r.status === "rejected") {
+          const msg = String((r.reason as Error)?.message || r.reason);
+          console.warn(`figures vision ${backend.label} batch failed:`, backend.auth ? msg.replaceAll(backend.auth, "***") : msg);
+        }
+      });
+      if (ok.length) {
+        picks = ok.flat();
+        lastFigureNote = `vision:${backend.label}:${backend.model}`;
+        break;
+      }
     }
     if (picks) picks = finalizePicks(s, picks, max);
     else picks = finalizePicks(s, cands.filter((c) => c.imageOps > 0 && c.text.length < 400).map((c) => {
@@ -318,7 +435,10 @@ export async function pickFigures(decks: SlideDeck[], s: LectureSummary): Promis
       return { c, section: cited.length ? cited[0] : matchSection(s, c.text), caption: c.text.slice(0, 120), relevance: (cited.length ? 8 : 6) + Math.min(c.score, 2) / 10 };
     }).filter((p) => p.section >= 0), Math.min(max, 4), PER_SECTION(), HEURISTIC_MIN_REL);
     if (!picks.length) lastFigureNote = "no relevant figures";
-    const multi = decks.length > 1;
+    else if (focused.length < decks.length && !lastFigureNote.startsWith("vision:")) {
+      lastFigureNote = (lastFigureNote ? `${lastFigureNote}; ` : "") + `filtered ${decks.length - focused.length} prior deck(s)`;
+    }
+    const multi = focused.length > 1 || decks.length > 1;
     return picks.sort((a, b) => a.section - b.section || a.c.deck.localeCompare(b.c.deck) || a.c.page - b.c.page)
       .map(({ c, section, caption }) => ({ page: c.page, deck: multi ? c.deck : undefined, caption, section, src: `data:image/jpeg;base64,${c.jpeg!.toString("base64")}` }));
   } catch (e) { lastFigureNote = `failed: ${(e as Error).message}`.slice(0, 300); console.warn("figure extraction failed, text-only PDF:", (e as Error).message); return []; }

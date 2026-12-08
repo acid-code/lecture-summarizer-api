@@ -12,6 +12,7 @@ import { getProvider, type AudioInput, type LectureContext, type Repair, type Tr
 import { applyRepairs, isTranscriptThin, cleanTranscript, transcriptSpanSec, transcriptChars } from "../providers/prompts";
 import { dedupeTranscript } from "../providers/dedupe";
 import { GeminiOverloadedError, overloadHoldMs } from "../providers/overload";
+import { setLocalProgressHook, type LocalLlmPhase } from "../providers/local-llm";
 import { deleteFileUrl, saveArtifact } from "../storage";
 import { renderStudyHtml, studyFooterTemplate } from "./render";
 import { figuresEnabled, pickFigures, lastFigureNote, type SlideDeck } from "../figures";
@@ -35,6 +36,12 @@ export interface Artifacts {
   blobHold?: boolean;
   /** Heavy-stage run lease: set (and persisted) before repair/summary/pdf work starts, cleared when the invocation writes back. */
   run?: { stage: string; n: number; at: number };
+  /**
+   * After ASR: wait (briefly) for the phone to transcript-match Moodle decks before the expensive summary.
+   * slidesMatchWaitUntil = deadline; slidesMatchDone = files arrived, timed out, or wait disabled.
+   */
+  slidesMatchWaitUntil?: number;
+  slidesMatchDone?: boolean;
 }
 
 /**
@@ -82,6 +89,16 @@ export interface ProgressDetail {
 
 const STAGE_LABEL: Record<string, string> = { queued: "Queued", asr: "Transcribing", repair: "Fixing terms", summary: "Summarizing", pdf: "Building PDF", done: "Done", failed: "Failed" };
 export function stageLabel(s: string) { return STAGE_LABEL[s] ?? s; }
+
+/** How long summary waits for post-ASR Moodle deck matching (0 = off). Default 2 min. */
+export const slidesMatchWaitMs = () => Math.max(0, Number(process.env.SLIDES_MATCH_WAIT_MS ?? 120_000));
+
+async function lectureHasDecks(lectureId: string, slidesUrl: string | null): Promise<boolean> {
+  if (slidesUrl) return true;
+  const rows = await db.select({ id: schema.lectureFiles.id }).from(schema.lectureFiles)
+    .where(eq(schema.lectureFiles.lectureId, lectureId)).limit(1);
+  return rows.length > 0;
+}
 
 
 /** ASR window length (s): long audio is transcribed in windows so Gemini's JSON output is not truncated. */
@@ -171,7 +188,9 @@ async function cloneForDensity(lectureId: string, src: Artifacts, density: Densi
   if (existing) return existing;
 
   const a: Artifacts = JSON.parse(JSON.stringify(src));
-  delete a.summary; delete a.sourceSummary; delete a.html; delete a.pdf; delete a.hier; delete a.hierFailed; delete a.figures; delete a.coverage; delete a.coverageBefore; delete a.run; delete a.holdUntil; delete a.overloadHolds; delete a.blobHold;
+  delete a.summary; delete a.sourceSummary; delete a.html; delete a.pdf; delete a.hier; delete a.hierFailed; delete a.figures; delete a.coverage; delete a.coverageBefore; delete a.run; delete a.holdUntil; delete a.overloadHolds; delete a.blobHold; delete a.slidesMatchWaitUntil;
+  // Sibling densities run after decks already exist — don't re-wait for phone matching.
+  a.slidesMatchDone = true;
   if (density !== "detailed" && sourceSummary?.sections?.length) a.sourceSummary = sourceSummary;
   a.options = { ...(a.options ?? {}), density, densities: undefined, live: false };
   const stage = resumeStage(a); a.progressDetail = { stage, label: stageLabel(stage) };
@@ -395,6 +414,26 @@ export async function advanceJob(jobId: string) {
     courseExcerpts: (q, budget) => retrieveExcerpts(course?.contextText, q, budget),
   };
   const a = JSON.parse(job.artifacts) as Artifacts;
+  const currentEarly: Stage = job.stage === "failed" ? resumeStage(a) : (job.stage as Stage);
+  // Post-ASR presentation match: hold the expensive summary until decks land (or the wait times out).
+  if (currentEarly === "summary" && !a.slidesOnly && !a.slidesMatchDone && slidesMatchWaitMs() > 0) {
+    const hasDecks = await lectureHasDecks(lecture.id, lecture.slidesUrl);
+    if (hasDecks || (a.slidesMatchWaitUntil != null && Date.now() >= a.slidesMatchWaitUntil)) {
+      a.slidesMatchDone = true;
+      delete a.slidesMatchWaitUntil;
+      delete a.holdUntil;
+      await db.update(schema.jobs).set({ artifacts: JSON.stringify(a), updatedAt: Date.now() }).where(eq(schema.jobs.id, jobId));
+    } else {
+      a.slidesMatchWaitUntil ??= Date.now() + slidesMatchWaitMs();
+      const left = Math.max(1, Math.ceil((a.slidesMatchWaitUntil - Date.now()) / 1000));
+      a.progressDetail = { stage: "summary", label: `Matching presentations… (${left}s)` };
+      a.holdUntil = Date.now() + 10_000;
+      const [held] = await db.update(schema.jobs)
+        .set({ stage: "summary", artifacts: JSON.stringify(a), updatedAt: Date.now() })
+        .where(eq(schema.jobs.id, jobId)).returning();
+      return held;
+    }
+  }
   if (job.stage !== "failed" && a.holdUntil && a.holdUntil > Date.now()) return job; // soft hold: don't call Gemini / Blob yet
   delete a.holdUntil; delete a.blobHold;
   const ai = getProvider();
@@ -425,6 +464,16 @@ export async function advanceJob(jobId: string) {
     a.run = { stage: current, n: d.n, at };
     await db.update(schema.jobs).set({ artifacts: JSON.stringify(a), updatedAt: at }).where(eq(schema.jobs.id, jobId));
   }
+  // Surface local GPU queue/switch/running/gemini into progress_detail so Android polls show real pending state.
+  let lastLocalLabel = "";
+  setLocalProgressHook(async (_phase: LocalLlmPhase, label: string) => {
+    if (!label || label === lastLocalLabel) return;
+    lastLocalLabel = label;
+    a.progressDetail = { stage: current, label };
+    await db.update(schema.jobs)
+      .set({ artifacts: JSON.stringify(a), updatedAt: Date.now() })
+      .where(eq(schema.jobs.id, jobId));
+  });
   try {
     switch (current) {
       case "queued":
@@ -568,7 +617,7 @@ export async function advanceJob(jobId: string) {
           next = "summary";
           break;
         }
-        const figures = figuresEnabled() ? await withTimeout(slideDecks(lecture).then((d) => pickFigures(d, a.summary!)), Number(process.env.FIGURES_TIMEOUT_MS || 90_000), "figures")
+        const figures = figuresEnabled() ? await withTimeout(slideDecks(lecture).then((d) => pickFigures(d, a.summary!, lecture.title)), Number(process.env.FIGURES_TIMEOUT_MS || 90_000), "figures")
           .catch((e) => { console.warn("figures skipped:", (e as Error).message); return []; }) : [];
         a.figures = figures.map(({ src: _src, ...f }) => f); a.figuresNote = figuresEnabled() ? lastFigureNote : "FIGURES=off";
         // Lecture number only when the source says so (title like "הרצאה 5" / "Lecture 5"); never guessed from list position.
@@ -637,6 +686,8 @@ export async function advanceJob(jobId: string) {
       .set({ stage: "failed", error: `${current}: ${shortErr(e)}`, artifacts: JSON.stringify(a), updatedAt: Date.now() })
       .where(eq(schema.jobs.id, jobId)).returning();
     return row;
+  } finally {
+    setLocalProgressHook(null);
   }
 }
 

@@ -26,7 +26,7 @@ export { cooldowns } from "./quota";
 const INLINE_MAX = 15 * 1024 * 1024; // inline small files (request limit ~20 MB); larger go through the Files API
 import { geminiKeys, keyId, keyPool, maskKey } from "./keys";
 import { backoffMs, classifyGeminiError, GeminiOverloadedError, overloadFallback } from "./overload";
-import { localJson, localLlmAvailable, preferLocalStage, type LocalStage } from "./local-llm";
+import { ensureLocalLlm, localJson, localLlmAvailable, preferLocalStage, reportLocalPhase, type LocalStage } from "./local-llm";
 export { GeminiOverloadedError } from "./overload";
 const clients = new Map<string, GoogleGenAI>();
 const clientFor = (key: string) => { let c = clients.get(key); if (!c) clients.set(key, c = new GoogleGenAI({ apiKey: key })); return c; };
@@ -222,19 +222,26 @@ export function salvageSegments(raw: string): { start: number; end: number; text
 
 /** Route a JSON text prompt through local LLM when preferred (or as fallback on Gemini quota/overload). */
 async function hybridJson<T>(stage: LocalStage, prompt: string, opts: { maxTokens?: number; expectArray?: boolean } = {}): Promise<T> {
-  if (preferLocalStage(stage) && await localLlmAvailable()) {
-    try {
-      return await localJson<T>(prompt, opts);
-    } catch (e) {
-      console.warn(`local-llm ${stage} failed, falling back to Gemini: ${(e as Error).message}`);
+  if (preferLocalStage(stage)) {
+    const ready = (await localLlmAvailable()) || (await ensureLocalLlm());
+    if (ready) {
+      try {
+        return await localJson<T>(prompt, opts);
+      } catch (e) {
+        console.warn(`local-llm ${stage} failed, falling back to Gemini: ${(e as Error).message}`);
+      }
     }
   }
   try {
+    await reportLocalPhase("gemini", "Gemini fallback…");
     return await json<T>([prompt]);
   } catch (e) {
-    if ((e instanceof QuotaError || e instanceof GeminiOverloadedError) && await localLlmAvailable()) {
-      console.warn(`gemini ${stage} unavailable (${(e as Error).message.slice(0, 80)}), falling back to local-llm`);
-      return await localJson<T>(prompt, opts);
+    if (e instanceof QuotaError || e instanceof GeminiOverloadedError) {
+      const ready = (await localLlmAvailable(true)) || (await ensureLocalLlm());
+      if (ready) {
+        console.warn(`gemini ${stage} unavailable (${(e as Error).message.slice(0, 80)}), falling back to local-llm`);
+        return await localJson<T>(prompt, opts);
+      }
     }
     throw e;
   }

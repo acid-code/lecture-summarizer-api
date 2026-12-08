@@ -78,7 +78,7 @@ Edit `.env.docker` before restarting:
 - `GEMINI_API_KEY` or `GEMINI_API_KEYS`: required for real ASR/repair/summary processing.
 - `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS`: optional model overrides.
 - `API_TOKEN`: set the same bearer token in the Android app.
-- `MISTRAL_API_KEY`: optional for automatic figure selection.
+- `FIGURES_VISION_URL` / `FIGURES_VISION_MODEL`: local OpenAI-compatible vision for figure selection (e.g. Ollama). `MISTRAL_API_KEY`: optional cloud fallback.
 - `R2_*`: optional Cloudflare R2 uploads. When omitted, uploads and artifacts use `./data`.
 - `DATABASE_URL`: leave unset for local SQLite, or set a Turso `libsql://` URL.
 - `DATABASE_AUTH_TOKEN`: required with a Turso database.
@@ -207,8 +207,8 @@ The `pdf` stage (`src/lib/figures/`) embeds important graphs/diagrams from the l
 
 1. Each PDF deck (PPTX via LibreOffice → PDF when `soffice` exists) is analyzed with unpdf: text length + image/vector paint ops per page. Pages with images/drawings are pre-filtered and capped (`FIGURES_MAX_PAGES`).
 2. Candidates are rendered as whole-slide JPEG thumbnails (~1000 px, q75) with `pdftoppm`, or in-process with unpdf + `@napi-rs/canvas` (serverless).
-3. **Mistral vision** (`MISTRAL_VISION_MODEL`, default `ministral-14b-2512`) picks up to `FIGURES_MAX` figures `{page, section, caption}` in one call. Gemini still writes the text summary.
-4. Fallback without `MISTRAL_API_KEY` / on error: image-heavy, low-text slides, section matched by slide citation or lexical overlap.
+3. **Local vision first** (`FIGURES_VISION_URL` + `FIGURES_VISION_MODEL`, e.g. Ollama `qwen3.5:4b`) picks up to `FIGURES_MAX` figures `{page, section, caption}`. Optional Mistral cloud fallback if `MISTRAL_API_KEY` is set. Gemini still writes the text summary.
+4. Fallback without a reachable vision backend / on error: image-heavy, low-text slides, section matched by slide citation or lexical overlap.
 5. `render.ts` places each figure (caption RTL when Hebrew, `[שקף N]`) after its section. Figure metadata is kept in `artifacts.figures`. Failures never fail the job (text-only PDF). `FIGURES=off` disables.
 
 Limits: PPTX figures need LibreOffice (not on Vercel → PPTX decks stay text-only there; PDFs work). ~6 JPEGs add ≈1 MB to the PDF.

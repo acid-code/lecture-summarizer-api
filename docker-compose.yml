@@ -17,4 +17,5 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
+      - /opt/llama-server/fallback-token:/opt/llama-server/fallback-token:ro
     restart: unless-stopped
