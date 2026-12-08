@@ -7,12 +7,11 @@ import { hierarchicalStep } from "./hierarchical";
 import type { AiProvider, Repair, LectureSummary, Transcript, WindowTranscript } from "./types";
 
 /**
- * Model ladder, highest free-tier daily quota first (AI Studio free project, Oct 2026):
- *   gemini-3.5-flash-lite, gemini-3.1-flash-lite ~15 RPM / 500 RPD
- *   gemini-3.8-flash, gemini-flash-latest, gemini-3.5-flash ~5 RPM / 20 RPD
- * On 429/quota errors the next model is tried. GEMINI_MODEL / GEMINI_FALLBACK_MODELS override.
+ * Model ladder, smartest first (flash before flash-lite). The flash models have the smaller free-tier daily quota
+ * (~5 RPM / 20 RPD vs ~15 RPM / 500 RPD for lite), so an RPD-exhausted flash model is skipped (persisted cooldown)
+ * and the lite models remain the fallback. GEMINI_MODEL / GEMINI_FALLBACK_MODELS override.
  */
-export const DEFAULT_LADDER = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash"];
+export const DEFAULT_LADDER = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
 export const models = () => {
   const primary = process.env.GEMINI_MODEL || DEFAULT_LADDER[0];
   const fb = process.env.GEMINI_FALLBACK_MODELS !== undefined
@@ -50,108 +49,53 @@ async function uploadToGemini(ai: GoogleGenAI, url: string, fallbackMime: string
 }
 
 /**
- * Walk the Lite-first ladder, skipping models persisted as RPD-exhausted (until next UTC midnight).
- * - Daily quota (RPD) 429 → persist cooldown, move to next model, never retry it again today.
- * - Per-minute (RPM) 429 → short backoff (Google retryDelay, capped) and retry the same model once, then next model.
- * - 503 / UNAVAILABLE / high demand → switch immediately to GEMINI_FALLBACK_MODEL (default gemini-3.1-flash-lite), then other
- *   ladder rungs; when all are busy, return to the primary with exp backoff + jitter and alternate again (GEMINI_OVERLOAD_RETRIES
- *   rounds, default 3, within the budget). Keys are NOT rotated for overload; if everything stays busy a GeminiOverloadedError
- *   is thrown and the pipeline soft-holds the job (auto-retry, never failed).
- * - 500 INTERNAL → bounded jittered backoff (GEMINI_RETRIES). All waits share GEMINI_RETRY_BUDGET_MS.
- * - Invalid/revoked key → next key. Quota: when a key's ladder is exhausted the next key is tried; a key whose
- *   ladder hit RPD is skipped until 00:00 UTC. If every key is exhausted/rate-limited, throw a short QuotaError.
+ * Model-major, key-minor: for each model on the ladder (smartest first), every key is tried before moving down to
+ * the next model. The starting key rotates round-robin per request, so all keys share the load.
+ * - Daily quota (RPD) 429 → persist cooldown for that model#key, next key (same model).
+ * - RPM 429, 503/overloaded, transient 5xx → next key (same model) right away; next model once every key failed.
+ * - Invalid/revoked key → next key.
+ * - Every model#key exhausted by daily quota → QuotaError. Anything busy/rate-limited → GeminiOverloadedError
+ *   (the pipeline soft-holds the job and auto-retries; never a hard failure).
+ * Cooldown rows are per key (`model#keyId`), so one key's RPD doesn't block the others.
  */
-async function withRetry<T>(f: (model: string, ai: GoogleGenAI) => Promise<T>, tries = Number(process.env.GEMINI_RETRIES || 5)): Promise<T> {
-  const keys = keyPool.available(geminiKeys());
-  let authErr: Error | undefined, sawQuota = false, sawRpm = false;
-  for (let i = 0; i < keys.length; i++) {
-    try { return await withRetryKey(keys[i], i, f, tries); } catch (e) {
-      if (e instanceof KeyAuthError) { authErr = e; console.warn(`gemini key#${i} (${keyId(keys[i])}): auth error, trying next key`); continue; }
-      if (!(e instanceof QuotaError)) throw e;
-      sawQuota = true;
-      if ((e as KeyQuotaError).daily) keyPool.markExhausted(keys[i]);
-      else sawRpm = true;
-      if (i + 1 < keys.length) console.warn(`gemini key ${maskKey(keys[i])}: model ladder exhausted, switching to next key (${i + 2}/${keys.length})`);
+let rrStart = 0;
+async function withRetry<T>(f: (model: string, ai: GoogleGenAI) => Promise<T>): Promise<T> {
+  const pool = keyPool.available(geminiKeys());
+  if (!pool.length) throw new QuotaError();
+  const off = rrStart++ % pool.length;
+  const keys = [...pool.slice(off), ...pool.slice(0, off)];
+  const ladder = models();
+  const { available } = await availableModels(ladder.flatMap((m) => keys.map((k) => `${m}#${keyId(k)}`)));
+  let authErr: Error | undefined, sawDaily = false, sawBusy = false;
+  for (const model of ladder) {
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i], kid = keyId(key), slot = `${model}#${kid}`;
+      if (!available.includes(slot)) { sawDaily = true; continue; }
+      const tag = `gemini model=${model} key#${i}(${kid})`;
+      try { return await f(model, clientFor(key)); } catch (e) {
+        const msg = (e as Error).message ?? "";
+        const kind = classifyGeminiError(msg);
+        if (kind === "auth") { authErr = new KeyAuthError(`${tag}: ${msg.slice(0, 200)}`); console.warn(`${tag}: auth error, trying next key`); continue; }
+        if (kind === "daily_quota") {
+          sawDaily = true;
+          await markExhausted(slot, msg);
+          console.warn(`${tag}: daily quota (RPD) hit, trying next key (same model)`);
+          continue;
+        }
+        if (kind === "rpm" || kind === "overloaded" || kind === "transient") {
+          sawBusy = true;
+          console.warn(`${tag}: ${kind}, trying next key (same model)`);
+          continue;
+        }
+        throw e;
+      }
     }
   }
-  if (authErr && !sawQuota) throw new Error(authErr.message);
-  // If any key only hit per-minute RPM (not daily RPD), soft-hold instead of hard-failing with a fake RPD error.
-  if (sawRpm) throw new GeminiOverloadedError(models());
+  if (authErr && !sawDaily && !sawBusy) throw new Error(authErr.message);
+  if (sawBusy) throw new GeminiOverloadedError(ladder);
   throw new QuotaError();
 }
-class KeyQuotaError extends QuotaError { constructor(public daily: boolean) { super(); } }
 class KeyAuthError extends Error {}
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** One key: walk its model ladder. Cooldown rows are per key (`model#keyId`), so one key's RPD doesn't block others. */
-async function withRetryKey<T>(key: string, kidx: number, f: (model: string, ai: GoogleGenAI) => Promise<T>, tries: number): Promise<T> {
-  const ai = clientFor(key), kid = keyId(key), slot = (m: string) => `${m}#${kid}`;
-  const budget = Number(process.env.GEMINI_RETRY_BUDGET_MS || 90_000);
-  const overloadTries = Number(process.env.GEMINI_OVERLOAD_RETRIES || 3);
-  const start = Date.now();
-  let transient = 0, overloaded = 0;
-  const all = models();
-  const { available } = await availableModels(all.map(slot));
-  const ladder = all.filter((m) => available.includes(slot(m)));
-  if (!ladder.length) throw new KeyQuotaError(true);
-  let idx = 0, rpmRetried = false, onlyDaily = true;
-  let override: string | null = null; // overload fallback model (may be outside the ladder)
-  const triedOverloaded = new Set<string>();
-  for (;;) {
-    if (!override && idx >= ladder.length) throw new KeyQuotaError(onlyDaily);
-    const model = override ?? ladder[idx];
-    try { return await f(model, ai); } catch (e) {
-      const msg = (e as Error).message ?? "";
-      const kind = classifyGeminiError(msg);
-      const tag = `gemini model=${model} key#${kidx}(${kid})`;
-      if (kind === "overloaded") {
-        // Busy model: switch to the alternate model right away (no waiting on a busy model). When the alternate is busy
-        // too, go back to the primary and back off (exp + jitter), then alternate again — until the budget is spent,
-        // after which the pipeline soft-holds the job (never a hard failure).
-        triedOverloaded.add(model);
-        const primary = ladder[idx];
-        const fb = overloadFallback(model, ladder, triedOverloaded);
-        if (fb && Date.now() - start <= budget) {
-          console.warn(`${tag}: 503 busy — switching to alternate model=${fb}`);
-          override = fb === primary ? null : fb;
-          continue;
-        }
-        overloaded++;
-        const wait = backoffMs(overloaded, Number(process.env.GEMINI_OVERLOAD_BASE_MS || 2000), 20_000);
-        if (overloaded > overloadTries || Date.now() - start + wait > budget) {
-          console.warn(`${tag}: all models busy after ${overloaded - 1} rounds — holding job (tried ${[...triedOverloaded].join(",")})`);
-          throw new GeminiOverloadedError([...triedOverloaded]);
-        }
-        console.warn(`${tag}: all models busy — back to model=${primary}, backing off ${Math.round(wait / 1000)}s (round ${overloaded}/${overloadTries})`);
-        await sleep(wait);
-        override = null; triedOverloaded.clear();
-        continue;
-      }
-      if (kind === "daily_quota" || kind === "rpm") {
-        if (override) { override = null; } // fallback model out of quota → resume the ladder
-        if (kind === "daily_quota") { console.warn(`${tag}: daily quota (RPD) hit, next model`); await markExhausted(slot(model), msg); if (ladder[idx] === model) idx++; rpmRetried = false; continue; }
-        const wait = Math.min(20_000, (retryDelaySec(msg) ?? 5) * 1000) + Math.random() * 1000;
-        if (!rpmRetried && Date.now() - start + wait <= budget) {
-          console.warn(`${tag}: per-minute rate limit (RPM), retrying in ${Math.round(wait / 1000)}s`);
-          rpmRetried = true;
-          await sleep(wait);
-          continue;
-        }
-        console.warn(`${tag}: still rate-limited, trying next model`);
-        onlyDaily = false;
-        if (ladder[idx] === model) idx++;
-        rpmRetried = false;
-        continue;
-      }
-      if (kind === "auth") throw new KeyAuthError(`${tag}: ${msg.slice(0, 200)}`);
-      if (kind !== "transient" || ++transient >= tries) throw e;
-      const wait = backoffMs(transient, 3000, 30_000);
-      if (Date.now() - start + wait > budget) throw e;
-      console.warn(`${tag}: transient error (attempt ${transient}/${tries}), backing off ${Math.round(wait / 1000)}s`);
-      await sleep(wait);
-    }
-  }
-}
 
 /** Strip markdown fences and extract the first balanced JSON object/array from model text. */
 export function extractJson(text: string): string {
