@@ -422,6 +422,35 @@ export const geminiProvider: AiProvider = {
   },
 };
 
+const englishNameSchema = {
+  type: "OBJECT",
+  properties: {
+    items: { type: "ARRAY", items: { type: "OBJECT", properties: {
+      he: { type: "STRING" }, en: { type: "STRING" },
+    }, required: ["he", "en"] } },
+  },
+  required: ["items"],
+};
+
+/** English YouTube search phrase for Hebrew-only terms. Gemini only — never the local model. */
+export async function englishNames(terms: string[]): Promise<Record<string, string>> {
+  const unique = [...new Set(terms.map((t) => t.trim()).filter(Boolean))].slice(0, 6);
+  if (!unique.length) return {};
+  const raw = await rawJson([
+    `Give a short English YouTube search name for each academic term. ` +
+    `Return JSON {"items":[{"he":"<the original term>","en":"<2-6 English words>"}]}. No commentary.\n` +
+    JSON.stringify(unique),
+  ], englishNameSchema, 512);
+  const parsed = parse<{ items?: { he?: string; en?: string }[] }>(raw);
+  const out: Record<string, string> = {};
+  for (const item of parsed.items ?? []) {
+    const he = (item.he ?? "").trim();
+    const en = (item.en ?? "").replace(/\s+/g, " ").trim();
+    if (he && /^[A-Za-z0-9][A-Za-z0-9 +\-]{1,78}$/.test(en)) out[he] = en;
+  }
+  return out;
+}
+
 /** Lecture tutor uses the SAME key/model retry ladder as ASR and summaries. No tools/web access. */
 export async function tutorJson(system:string,payload:unknown):Promise<unknown>{
   const signal=AbortSignal.timeout(25000);

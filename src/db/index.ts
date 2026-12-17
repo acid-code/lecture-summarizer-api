@@ -49,6 +49,8 @@ export function ensureDb() {
       `CREATE TABLE IF NOT EXISTS course_files (id TEXT PRIMARY KEY, course_id TEXT NOT NULL REFERENCES courses(id), name TEXT NOT NULL, mime TEXT NOT NULL, url TEXT NOT NULL, text TEXT, size INTEGER, created_at INTEGER NOT NULL)`,
       `CREATE INDEX IF NOT EXISTS course_files_course ON course_files(course_id)`,
       `CREATE TABLE IF NOT EXISTS model_cooldowns (model TEXT PRIMARY KEY, exhausted_until INTEGER NOT NULL, reason TEXT, updated_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS explainer_cache (term_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS explainer_quota (day TEXT PRIMARY KEY, units INTEGER NOT NULL)`,
     ], "write");
     // Additive, idempotent range metadata; never run against live DB in local tests.
     const fileCols=await client.execute(`PRAGMA table_info(lecture_files)`);
@@ -76,5 +78,10 @@ export function ensureDb() {
   })();
   ready.catch(() => { ready = null; });
   return ready;
+}
+
+/** One write. Caller must have awaited ensureDb(). */
+export function runSql(query: string, args: (string | number | null)[] = []) {
+  return init().client.execute({ sql: query, args });
 }
 export { schema };

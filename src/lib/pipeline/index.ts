@@ -16,6 +16,7 @@ import { setLocalProgressHook, type LocalLlmPhase } from "../providers/local-llm
 import { deleteFileUrl, saveArtifact } from "../storage";
 import { renderStudyHtml, studyFooterTemplate } from "./render";
 import { figuresEnabled, pickFigures, lastFigureNote, type SlideDeck } from "../figures";
+import { attachYoutubeExplainers, copyExplainers } from "../explainers/youtube";
 import { readFileUrl } from "../storage";
 
 export interface Artifacts {
@@ -559,11 +560,13 @@ export async function advanceJob(jobId: string) {
         a.options = { ...(a.options ?? {}), density: dn };
         const t0 = Date.now();
         let derived: LectureSummary | null = null;
+        let derivedFrom: LectureSummary | null = null;
         if (dn !== "detailed" && ai.deriveSummary) {
           const srcSum = a.sourceSummary ?? await latestDetailedSummary(lecture.id);
           if (srcSum?.sections?.length) {
             try {
               derived = await ai.deriveSummary(srcSum, dn, ctx);
+              derivedFrom = srcSum;
             } catch (e) {
               console.warn(`deriveSummary (${dn}) failed, falling back to transcript summarize:`, (e as Error).message);
             }
@@ -571,7 +574,7 @@ export async function advanceJob(jobId: string) {
         }
         if (derived) {
           a.summaryMode = "derived";
-          a.summary = fixBackwardRanges(derived);
+          a.summary = copyExplainers(fixBackwardRanges(derived), derivedFrom);
           delete a.sourceSummary;
           if (!a.slidesOnly) a.coverage = computeCoverage(tr, a.summary);
           a.summary.memory_pairs = memoryPairs(a.summary);
@@ -609,6 +612,9 @@ export async function advanceJob(jobId: string) {
         a.summary.memory_pairs=memoryPairs(a.summary);
         // Server-side truth wins over the model's flag.
         a.summary.transcript_thin = a.slidesOnly ? false : isTranscriptThin(tr, ctx.slidesText) || !!a.summary.transcript_thin;
+        // Detailed only. Shorter densities copy these clips in the derive branch. A missing key or a
+        // YouTube error leaves the summary as it is; this never calls the local model.
+        if (dn === "detailed") a.summary = await attachYoutubeExplainers(a.summary);
       });
       break;
       case "pdf": {

@@ -89,3 +89,17 @@ export const jobs = sqliteTable("jobs", {
 
 /** Ephemeral tutor request counters only; no questions, answers or raw device IDs. */
 export const tutorBuckets=sqliteTable("tutor_buckets",{bucketKey:text("bucket_key").primaryKey(),hits:integer("hits").notNull(),expiresAt:integer("expires_at").notNull()});
+
+/** YouTube search results keyed by the English concept, so the next lecture does not spend search quota again. */
+export const explainerCache = sqliteTable("explainer_cache", {
+  termKey: text("term_key").primaryKey(),
+  /** JSON video match, or the string "null" when a search found nothing. */
+  payload: text("payload").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/** Units spent on YouTube Data API for one Pacific-time day. Stops calls before the free quota. */
+export const explainerQuota = sqliteTable("explainer_quota", {
+  day: text("day").primaryKey(),
+  units: integer("units").notNull(),
+});

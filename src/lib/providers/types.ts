@@ -3,10 +3,22 @@ export interface Transcript { language: string; segments: Segment[] }
 /** A proposed term fix with evidence — an edit list, never a rewritten transcript. */
 export interface Repair { segment?: number; span: string; replacement: string; evidence: string; confidence: number }
 export type StructureMode = "topics" | "questions";
+/** A YouTube explainer for one ASR-backed concept. `lectureSec` is the moment in this lecture; `startSec` is a chapter in the video. */
+export interface ExplainerClip {
+  term: string;
+  lectureSec: number | null;
+  videoId: string;
+  title: string;
+  channel: string;
+  startSec: number | null;
+  url: string;
+}
 export interface SummarySection {
   heading: string;
   bullets: string[];
   citation?: string;
+  /** Set after the detailed summary, when a YouTube search matched this section. */
+  explainer?: ExplainerClip;
   /** style "prose": bullets are full paragraphs (rendered as <p>, not <li>). */
   style?: "prose";
   /** Present when structure_mode is "questions" (or inferred from heading). */
@@ -28,6 +40,8 @@ export interface LectureSummary {
   big_picture?: BigPicture | null;
   /** "questions" = drill/quiz walkthrough; omit or "topics" = usual spoken-topic sections. */
   structure_mode?: StructureMode;
+  /** Up to six concept clips. Compact and standard copies keep the detailed summary's list. */
+  explainers?: ExplainerClip[];
 }
 export interface BigPicture {
   /** 2-4 sentences: what the lecturer was trying to teach and why the examples were chosen. */
