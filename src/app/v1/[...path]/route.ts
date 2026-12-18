@@ -81,6 +81,10 @@ async function route(req: Request, { params }: Ctx) {
     }
     if (a === "courses" && b && c === "exam.pdf" && !d && m === "GET") return h.examPdf(b);
     if (a === "courses" && b && c === "exam.json" && !d && m === "GET") return h.examJson(b);
+    if (a === "courses" && b && c === "guide" && !d) {
+      if (m === "GET") return h.guideStatus(b);
+      if (m === "POST") return h.guideBuild(req, b);
+    }
     if (a === "courses" && b && c === "files") {
       if (m === "GET" && !d) return h.listCourseFiles(b);
       if (m === "GET" && d) return h.getCourseFile(b, d);

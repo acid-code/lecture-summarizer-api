@@ -11,6 +11,8 @@ export const courses = sqliteTable("courses", {
   examPdfUrl: text("exam_pdf_url"),
   examJsonUrl: text("exam_json_url"),
   examFingerprint: text("exam_fingerprint"),
+  guideJsonUrl: text("guide_json_url"),
+  guideFingerprint: text("guide_fingerprint"),
   createdAt: integer("created_at").notNull(),
   /** Owning install (X-Device-Id). NULL = legacy, unclaimed (claimable via POST /v1/devices/claim). */
   deviceId: text("device_id"),

@@ -8,7 +8,7 @@ import { parseDensity, DENSITIES, type Density } from "../providers/types";
  */
 import { and, desc, eq, inArray, isNull, ne, type SQL } from "drizzle-orm";
 import { z } from "zod";
-import { db, ensureDb, schema } from "@/db";
+import { db, ensureDb, runSql, schema } from "@/db";
 import { pdfToText } from "../context";
 import { isPptx, pptxToText } from "../pptx";
 import { bad, id, notFound } from "../http";
@@ -23,6 +23,8 @@ import { memoryPairs } from "../study/memory";
 import { htmlToPdf } from "../pdf";
 import { renderStudyHtml } from "../pipeline/render";
 import { createHash } from "node:crypto";
+import { attachYoutubeExplainers, budgetCap, copyExplainers, pickConcepts, quotaDay } from "../explainers/youtube";
+import { buildCourseGuide, courseGuideOrder } from "../explainers/guide";
 
 const j = (b: unknown, status = 200) => Response.json(b, { status });
 
@@ -563,7 +565,7 @@ export async function listSummaries(lid: string) {
   return j({ lecture_id: lid, densities: out });
 }
 
-type ExamSourceRow = { lecture_id: string; title: string; kind: string; density: Density; job_id: string; summary: Artifacts["summary"] };
+type ExamSourceRow = { lecture_id: string; title: string; kind: string; density: Density; job_id: string; recorded_at: string | null; created_at: number; summary: Artifacts["summary"] };
 
 async function examSources(courseId: string, excluded: string[] = []): Promise<ExamSourceRow[]> {
   const lectures = await db.select().from(schema.lectures).where(eq(schema.lectures.courseId, courseId)).orderBy(schema.lectures.createdAt);
@@ -580,11 +582,13 @@ async function examSources(courseId: string, excluded: string[] = []): Promise<E
       if (selected) { density = candidateDensity; break; }
     }
     if (!selected) continue;
-    const artifacts = JSON.parse(selected.artifacts) as Artifacts;
+    let artifacts: Artifacts;
+    try { artifacts = JSON.parse(selected.artifacts) as Artifacts; }
+    catch { continue; }
     if (!artifacts.summary) continue;
     const title = lecture.title.toLowerCase();
     const kind = /(תרגול|recitation|exercise|tutorial)/i.test(title) ? "recitation" : "lecture";
-    out.push({ lecture_id: lecture.id, title: lecture.title, kind, density, job_id: selected.id, summary: artifacts.summary });
+    out.push({ lecture_id: lecture.id, title: lecture.title, kind, density, job_id: selected.id, recorded_at: lecture.recordedAt, created_at: lecture.createdAt, summary: artifacts.summary });
   }
   return out;
 }
@@ -668,6 +672,146 @@ export async function examJson(courseId: string) {
   return new Response(new Uint8Array(data), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
 }
 
+async function guideFingerprint(courseId: string, excluded: string[] = []) {
+  const sources = courseGuideOrder(await examSources(courseId, excluded));
+  const payload = JSON.stringify({
+    courseId,
+    excluded: [...excluded].sort(),
+    guide: 5,
+    sources: sources.map((s) => [s.lecture_id, s.job_id, s.density, s.summary?.explainers?.length ?? 0]),
+  });
+  return createHash("sha256").update(payload).digest("hex").slice(0, 32);
+}
+
+async function persistSummary(jobId: string, summary: NonNullable<Artifacts["summary"]>) {
+  const job = await db.query.jobs.findFirst({ where: eq(schema.jobs.id, jobId) });
+  if (!job || job.stage !== "done") return;
+  try {
+    const artifacts = JSON.parse(job.artifacts) as Artifacts;
+    artifacts.summary = summary;
+    await db.update(schema.jobs).set({ artifacts: JSON.stringify(artifacts) }).where(eq(schema.jobs.id, jobId));
+  } catch { /* a job rewritten while the guide is building must not fail the guide */ }
+}
+
+const guideLocks = new Map<string, Promise<unknown>>();
+
+async function withGuideLock<T>(courseId: string, work: () => Promise<T>): Promise<T> {
+  const previous = guideLocks.get(courseId) ?? Promise.resolve();
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const current = previous.catch(() => {}).then(() => gate);
+  guideLocks.set(courseId, current);
+  await previous.catch(() => {});
+  try { return await work(); }
+  finally {
+    release();
+    if (guideLocks.get(courseId) === current) guideLocks.delete(courseId);
+  }
+}
+
+async function quotaExhausted(): Promise<boolean> {
+  const row = await runSql(`SELECT units FROM explainer_quota WHERE day = ?`, [quotaDay()]);
+  return Number(row.rows[0]?.units ?? 0) >= budgetCap();
+}
+
+async function clipsIncomplete(sources: ExamSourceRow[]): Promise<boolean> {
+  if (!(await quotaExhausted())) return false;
+  return sources.some((source) => {
+    if (source.density !== "detailed" || !source.summary) return false;
+    return pickConcepts(source.summary).length > (source.summary.explainers?.length ?? 0);
+  });
+}
+
+/** Fill missing YouTube clips on a detailed summary, then copy them onto the lecture's other finished densities. */
+async function fillGuideClips(source: ExamSourceRow): Promise<ExamSourceRow> {
+  if (source.density !== "detailed" || !source.summary || source.summary.explainers?.length) return source;
+  const attached = await attachYoutubeExplainers(source.summary);
+  if (attached === source.summary || !attached.explainers?.length) return { ...source, summary: attached };
+  await persistSummary(source.job_id, attached);
+  const others = await db.select().from(schema.jobs).where(and(eq(schema.jobs.lectureId, source.lecture_id), eq(schema.jobs.stage, "done")));
+  for (const job of others) {
+    if (job.id === source.job_id) continue;
+    try {
+      const artifacts = JSON.parse(job.artifacts) as Artifacts;
+      if (!artifacts.summary) continue;
+      const copied = copyExplainers(artifacts.summary, attached);
+      if ((copied.explainers?.length ?? 0) <= (artifacts.summary.explainers?.length ?? 0)) continue;
+      artifacts.summary = copied;
+      await db.update(schema.jobs).set({ artifacts: JSON.stringify(artifacts) }).where(eq(schema.jobs.id, job.id));
+    } catch { /* a broken sibling job must not stop the guide */ }
+  }
+  return { ...source, summary: attached };
+}
+
+async function guidePayload(courseId: string, fingerprint: string, sources: ExamSourceRow[], reused: boolean) {
+  const steps = buildCourseGuide(sources.map((s) => ({
+    lecture_id: s.lecture_id, title: s.title, kind: s.kind, recorded_at: s.recorded_at, created_at: s.created_at, summary: s.summary!,
+  })));
+  return { course_id: courseId, fingerprint, reused, clips_incomplete: await clipsIncomplete(sources), ready: true, stale: false, steps };
+}
+
+/** GET /v1/courses/{id}/guide — stored course learning guide, or an empty not-ready payload. */
+export async function guideStatus(courseId: string) {
+  const course = await db.query.courses.findFirst({ where: eq(schema.courses.id, courseId) });
+  if (!course) return notFound();
+  if (!course.guideJsonUrl) return j({ ready: false, stale: false, clips_incomplete: false, fingerprint: null, steps: [] });
+  let stored: { fingerprint?: string; clips_incomplete?: boolean; steps?: unknown };
+  try {
+    const { data } = await readFileUrl(course.guideJsonUrl);
+    stored = JSON.parse(data.toString()) as { fingerprint?: string; clips_incomplete?: boolean; steps?: unknown };
+  } catch {
+    return j({ ready: false, stale: true, clips_incomplete: false, fingerprint: null, steps: [] });
+  }
+  const fingerprint = await guideFingerprint(courseId);
+  const stale = !!course.guideFingerprint && course.guideFingerprint !== fingerprint;
+  return j({
+    ready: true,
+    stale: stale || !!stored.clips_incomplete,
+    clips_incomplete: !!stored.clips_incomplete,
+    fingerprint: course.guideFingerprint ?? stored.fingerprint ?? null,
+    steps: stored.steps ?? [],
+  });
+}
+
+/** POST /v1/courses/{id}/guide — build the ordered subject → video guide for the exam hub. */
+export async function guideBuild(req: Request, courseId: string) {
+  const course = await db.query.courses.findFirst({ where: eq(schema.courses.id, courseId) });
+  if (!course) return notFound();
+  const parsed = z.object({
+    force: z.boolean().optional().default(false),
+    exclude_lecture_ids: z.array(z.string()).max(500).optional().default([]),
+  }).safeParse(await req.json().catch(() => ({})));
+  if (!parsed.success) return bad(parsed.error.message);
+  const excluded = [...new Set(parsed.data.exclude_lecture_ids)];
+  return withGuideLock(courseId, async () => {
+    const latest = await db.query.courses.findFirst({ where: eq(schema.courses.id, courseId) });
+    if (!latest) return notFound();
+    let sources = courseGuideOrder(await examSources(courseId, excluded));
+    if (!sources.length) return j({ fingerprint: null, reused: false, clips_incomplete: false, ready: false, stale: false, steps: [] });
+
+    const before = await guideFingerprint(courseId, excluded);
+    if (!parsed.data.force && latest.guideFingerprint === before && latest.guideJsonUrl) {
+      try {
+        const { data } = await readFileUrl(latest.guideJsonUrl);
+        const stored = JSON.parse(data.toString()) as { clips_incomplete?: boolean; steps?: unknown };
+        if (!stored.clips_incomplete) {
+          return j({ fingerprint: before, reused: true, clips_incomplete: false, ready: true, stale: false, steps: stored.steps ?? [] });
+        }
+      } catch { /* rebuild if the stored guide cannot be read */ }
+    }
+
+    const filled: ExamSourceRow[] = [];
+    for (const source of sources) filled.push(await fillGuideClips(source));
+    sources = filled;
+    const fingerprint = await guideFingerprint(courseId, excluded);
+    const pack = await guidePayload(courseId, fingerprint, sources, false);
+    const guideJsonUrl = await saveFile("artifacts", `${courseId}-guide.json`, JSON.stringify(pack), "application/json");
+    if (latest.guideJsonUrl && latest.guideJsonUrl !== guideJsonUrl) await deleteFileUrl(latest.guideJsonUrl).catch(() => {});
+    await db.update(schema.courses).set({ guideJsonUrl, guideFingerprint: fingerprint }).where(eq(schema.courses.id, courseId));
+    return j(pack);
+  });
+}
+
 export async function summaryFile(lid: string, kind: "pdf" | "html" | "json", density?: Density) {
   const job = await latestDone(lid, density); if (!job) return j({ error: density ? `no finished ${density} summary` : "no finished job" }, 404);
   const a = JSON.parse(job.artifacts) as Artifacts;
@@ -725,6 +869,7 @@ export async function deleteCourse(cid: string) {
   if (c.contextPdfUrl) urls.add(c.contextPdfUrl);
   if (c.examPdfUrl) urls.add(c.examPdfUrl);
   if (c.examJsonUrl) urls.add(c.examJsonUrl);
+  if (c.guideJsonUrl) urls.add(c.guideJsonUrl);
   let blobErrors = 0;
   await Promise.all([...urls].map((u) => deleteFileUrl(u).catch((e) => { blobErrors++; console.warn("blob delete failed", u, e?.message); })));
   await db.delete(schema.courseFiles).where(eq(schema.courseFiles.courseId, cid));

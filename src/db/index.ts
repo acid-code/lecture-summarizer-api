@@ -68,6 +68,8 @@ export function ensureDb() {
       ["exam_pdf_url", "TEXT"],
       ["exam_json_url", "TEXT"],
       ["exam_fingerprint", "TEXT"],
+      ["guide_json_url", "TEXT"],
+      ["guide_fingerprint", "TEXT"],
     ] as const) {
       if (!cols.rows.some((r) => r.name === name)) {
         try { await client.execute(`ALTER TABLE courses ADD COLUMN ${name} ${type}`); }
