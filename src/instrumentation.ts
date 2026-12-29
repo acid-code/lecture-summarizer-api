@@ -15,6 +15,7 @@ export async function register() {
   const intervalMs = Math.max(60_000, Number(process.env.LOCAL_NUDGE_INTERVAL_MS || 5 * 60_000));
   const maxAdvance = Math.max(1, Number(process.env.LOCAL_NUDGE_MAX || 2));
   let running = false;
+  let lastGcAt = 0;
 
   const tick = async () => {
     if (running) return;
@@ -26,6 +27,16 @@ export async function register() {
         console.log(
           `[local-cron] nudge: scanned=${r.scanned} advanced=${r.advanced.length} retried=${r.retried.length} superseded=${r.superseded.length} errors=${r.errors.length}`,
         );
+      }
+      // Run R2 GC every 6 hours, or immediately if storage hit the 7 GB cap.
+      const now = Date.now();
+      if (r.blobWritable === false || now - lastGcAt > 6 * 3600_000) {
+        lastGcAt = now;
+        const { runBlobGc } = await import("./lib/blob-gc");
+        const gc = await runBlobGc({ dryRun: false, orphans: true });
+        if (gc.freedMb > 0 || gc.deleted.superseded > 0) {
+          console.log(`[local-cron] blob-gc: freed=${gc.freedMb}MB deleted=${JSON.stringify(gc.deleted)} failed=${gc.failed}`);
+        }
       }
     } catch (e) {
       console.warn("[local-cron] nudge failed:", (e as Error).message);

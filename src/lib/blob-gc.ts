@@ -10,7 +10,7 @@
  */
 import { eq, and, isNotNull, ne } from "drizzle-orm";
 import { db, schema } from "@/db";
-import { deleteFileUrl, listR2Objects, useR2 } from "./storage";
+import { deleteFileUrl, isR2ObjectUrl, listR2Objects, useR2 } from "./storage";
 import { parseDensity, type Density } from "./providers/types";
 
 const fmt = (n: number) => Math.round((n / (1024 * 1024)) * 10) / 10;
@@ -129,11 +129,12 @@ export async function runBlobGc(opts: { dryRun?: boolean; orphans?: boolean } = 
     } catch { /* ignore */ }
   }
 
+  const isManagedUrl = (u: string) => isR2ObjectUrl(u) || u.includes("blob.vercel-storage.com") || u.startsWith("local:");
   const audioTargets: { url: string; clear: () => Promise<void> }[] = [];
   const segs = await db.select().from(schema.segments).where(and(isNotNull(schema.segments.url), ne(schema.segments.url, "")));
   for (const s of segs) {
     if (!s.url || !asrCompleteIds.has(s.lectureId)) continue;
-    if (!s.url.includes("blob.vercel-storage.com") && !s.url.startsWith("local:")) continue;
+    if (!isManagedUrl(s.url)) continue;
     audioTargets.push({
       url: s.url,
       clear: async () => { await db.update(schema.segments).set({ url: null }).where(eq(schema.segments.id, s.id)); },
@@ -142,7 +143,7 @@ export async function runBlobGc(opts: { dryRun?: boolean; orphans?: boolean } = 
   const lecs = await db.select().from(schema.lectures).where(and(isNotNull(schema.lectures.audioUrl), ne(schema.lectures.audioUrl, "")));
   for (const l of lecs) {
     if (!l.audioUrl || !asrCompleteIds.has(l.id)) continue;
-    if (!l.audioUrl.includes("blob.vercel-storage.com") && !l.audioUrl.startsWith("local:")) continue;
+    if (!isManagedUrl(l.audioUrl)) continue;
     audioTargets.push({
       url: l.audioUrl,
       clear: async () => { await db.update(schema.lectures).set({ audioUrl: null }).where(eq(schema.lectures.id, l.id)); },
@@ -177,7 +178,7 @@ export async function runBlobGc(opts: { dryRun?: boolean; orphans?: boolean } = 
     try { a = JSON.parse(job.artifacts || "{}"); } catch { continue; }
     if (!a.pdf || !a.html || a.pdf === a.html) continue;
     if (a.pdf.endsWith(".html")) continue;
-    if (!a.html.includes("blob.vercel-storage.com") && !a.html.startsWith("local:")) continue;
+    if (!isManagedUrl(a.html)) continue;
     htmlTargets.push({ jobId: job.id, html: a.html });
   }
   const seenHtml = new Set<string>();
