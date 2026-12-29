@@ -8,7 +8,7 @@
  * Call runBlobGc from admin/cron. After each PDF write, pruneSupersededStudyBlobs
  * (scoped to that lecture) + releaseStudyBlobs on replace keep quota from climbing.
  */
-import { eq, and, isNotNull, ne } from "drizzle-orm";
+import { eq, and, isNotNull, ne, sql } from "drizzle-orm";
 import { db, schema } from "@/db";
 import { deleteFileUrl, isR2ObjectUrl, listR2Objects, useR2 } from "./storage";
 import { parseDensity, type Density } from "./providers/types";
@@ -79,15 +79,34 @@ export async function pruneSupersededStudyBlobs(opts: {
   let deleted = 0, failed = 0, freed = 0;
 
   const rows = opts.lectureId
-    ? await db.select().from(schema.jobs).where(and(eq(schema.jobs.lectureId, opts.lectureId), eq(schema.jobs.stage, "done")))
-    : await db.select().from(schema.jobs).where(eq(schema.jobs.stage, "done"));
+    ? await db.select({
+        id: schema.jobs.id,
+        lectureId: schema.jobs.lectureId,
+        updatedAt: schema.jobs.updatedAt,
+        density: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.options.density')`,
+        hasSummary: sql<number>`CASE WHEN json_extract(${schema.jobs.artifacts}, '$.summary') IS NOT NULL THEN 1 ELSE 0 END`,
+        pdf: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.pdf')`,
+        html: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.html')`,
+      }).from(schema.jobs).where(and(eq(schema.jobs.lectureId, opts.lectureId), eq(schema.jobs.stage, "done")))
+    : await db.select({
+        id: schema.jobs.id,
+        lectureId: schema.jobs.lectureId,
+        updatedAt: schema.jobs.updatedAt,
+        density: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.options.density')`,
+        hasSummary: sql<number>`CASE WHEN json_extract(${schema.jobs.artifacts}, '$.summary') IS NOT NULL THEN 1 ELSE 0 END`,
+        pdf: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.pdf')`,
+        html: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.html')`,
+      }).from(schema.jobs).where(eq(schema.jobs.stage, "done"));
 
-  const dropIds = new Set(supersededJobIds(rows));
+  const dropIds = new Set(supersededJobIds(rows.map((r) => ({
+    id: r.id,
+    lectureId: r.lectureId,
+    updatedAt: r.updatedAt,
+    artifacts: JSON.stringify({ options: r.density ? { density: r.density } : undefined, summary: r.hasSummary ? true : undefined }),
+  }))));
   for (const old of rows) {
     if (!dropIds.has(old.id)) continue;
-    let a: { pdf?: string; html?: string };
-    try { a = JSON.parse(old.artifacts || "{}"); } catch { continue; }
-    const urls = [...new Set([a.pdf, a.html].filter((u): u is string => !!u))];
+    const urls = [...new Set([old.pdf, old.html].filter((u): u is string => !!u))];
     if (!urls.length) continue;
     details.push(`superseded job ${old.id.slice(0, 8)} ×${urls.length}`);
     if (dryRun) { deleted += urls.length; continue; }
@@ -120,13 +139,15 @@ export async function runBlobGc(opts: { dryRun?: boolean; orphans?: boolean } = 
   );
 
   // Lectures whose ASR finished (asrComplete) — audio is no longer needed even if PDF failed.
-  const asrDoneJobs = await db.select({ lectureId: schema.jobs.lectureId, artifacts: schema.jobs.artifacts }).from(schema.jobs);
+  // Use json_extract instead of selecting full artifacts (100+ MB across 1000+ jobs exceeds Turso Hrana response memory).
+  const asrDoneJobs = await db.select({
+    lectureId: schema.jobs.lectureId,
+    asrComplete: sql<number | null>`json_extract(${schema.jobs.artifacts}, '$.asrComplete')`,
+    slidesOnly: sql<number | null>`json_extract(${schema.jobs.artifacts}, '$.slidesOnly')`,
+  }).from(schema.jobs);
   const asrCompleteIds = new Set<string>();
   for (const j of asrDoneJobs) {
-    try {
-      const a = JSON.parse(j.artifacts || "{}") as { asrComplete?: boolean; slidesOnly?: boolean };
-      if (a.asrComplete || a.slidesOnly || doneIds.has(j.lectureId)) asrCompleteIds.add(j.lectureId);
-    } catch { /* ignore */ }
+    if (j.asrComplete || j.slidesOnly || doneIds.has(j.lectureId)) asrCompleteIds.add(j.lectureId);
   }
 
   const isManagedUrl = (u: string) => isR2ObjectUrl(u) || u.includes("blob.vercel-storage.com") || u.startsWith("local:");
@@ -172,14 +193,16 @@ export async function runBlobGc(opts: { dryRun?: boolean; orphans?: boolean } = 
   }
 
   const htmlTargets: { jobId: string; html: string }[] = [];
-  const jobs = await db.select().from(schema.jobs).where(eq(schema.jobs.stage, "done"));
+  const jobs = await db.select({
+    id: schema.jobs.id,
+    pdf: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.pdf')`,
+    html: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.html')`,
+  }).from(schema.jobs).where(eq(schema.jobs.stage, "done"));
   for (const job of jobs) {
-    let a: { pdf?: string; html?: string };
-    try { a = JSON.parse(job.artifacts || "{}"); } catch { continue; }
-    if (!a.pdf || !a.html || a.pdf === a.html) continue;
-    if (a.pdf.endsWith(".html")) continue;
-    if (!isManagedUrl(a.html)) continue;
-    htmlTargets.push({ jobId: job.id, html: a.html });
+    if (!job.pdf || !job.html || job.pdf === job.html) continue;
+    if (job.pdf.endsWith(".html")) continue;
+    if (!isManagedUrl(job.html)) continue;
+    htmlTargets.push({ jobId: job.id, html: job.html });
   }
   const seenHtml = new Set<string>();
   for (const t of htmlTargets) {
@@ -212,17 +235,20 @@ export async function runBlobGc(opts: { dryRun?: boolean; orphans?: boolean } = 
 
     const referenced = new Set<string>();
     const add = (u?: string | null) => { if (u?.startsWith("http")) referenced.add(norm(u)); };
-    for (const l of await db.select().from(schema.lectures)) { add(l.audioUrl); add(l.slidesUrl); }
-    for (const s of await db.select().from(schema.segments)) add(s.url);
-    for (const f of await db.select().from(schema.lectureFiles)) add(f.url);
-    for (const f of await db.select().from(schema.courseFiles)) add(f.url);
-    for (const c of await db.select().from(schema.courses)) {
+    for (const l of await db.select({ audioUrl: schema.lectures.audioUrl, slidesUrl: schema.lectures.slidesUrl }).from(schema.lectures)) { add(l.audioUrl); add(l.slidesUrl); }
+    for (const s of await db.select({ url: schema.segments.url }).from(schema.segments)) add(s.url);
+    for (const f of await db.select({ url: schema.lectureFiles.url }).from(schema.lectureFiles)) add(f.url);
+    for (const f of await db.select({ url: schema.courseFiles.url }).from(schema.courseFiles)) add(f.url);
+    for (const c of await db.select({ contextPdfUrl: schema.courses.contextPdfUrl, examPdfUrl: schema.courses.examPdfUrl, examJsonUrl: schema.courses.examJsonUrl }).from(schema.courses)) {
       add(c.contextPdfUrl);
-      add((c as { examPdfUrl?: string | null }).examPdfUrl);
-      add((c as { examJsonUrl?: string | null }).examJsonUrl);
+      add(c.examPdfUrl);
+      add(c.examJsonUrl);
     }
-    for (const j of await db.select().from(schema.jobs)) {
-      try { const a = JSON.parse(j.artifacts || "{}"); add(a.pdf); add(a.html); } catch { /* ignore */ }
+    for (const j of await db.select({
+      pdf: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.pdf')`,
+      html: sql<string | null>`json_extract(${schema.jobs.artifacts}, '$.html')`,
+    }).from(schema.jobs)) {
+      add(j.pdf); add(j.html);
     }
     // Don't treat URLs we're about to delete as referenced for orphan calc after audio/html pass.
     for (const u of seenAudio) referenced.delete(u);
